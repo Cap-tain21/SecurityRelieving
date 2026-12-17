@@ -1,0 +1,6 @@
+{
+  "name": "Security Reliever Duty Tracker",
+  "description": "Mobile-friendly security duty attendance tracker with real-time Indian Standard Time (IST) logging, automated shift duration calculation, and admin reporting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
