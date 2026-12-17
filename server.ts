@@ -4,10 +4,12 @@
  */
 
 import express, { Request, Response } from 'express';
+import http from 'http';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
+import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { createServer as createViteServer } from 'vite';
 
 dotenv.config();
@@ -20,9 +22,18 @@ const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
 app.use(express.json());
 
-// Path to persistent data store
+// Path to local fallback store (ignored by Git)
 const DATA_DIR = path.resolve(__dirname, 'data');
 const DB_FILE = path.resolve(DATA_DIR, 'reliever_db.json');
+
+const OFFICIAL_POSTS = [
+  'Phase-1 Reception',
+  'Phase-2 Reception',
+  'SYF',
+  'FISERV',
+  '11th Floor Reception',
+  'Parking B3',
+] as const;
 
 interface ServerEmployee {
   id: string;
@@ -35,9 +46,27 @@ interface ServerEmployee {
   updatedAt: string;
 }
 
-// Predefined 26 Guards / Personnel from Excel Roster (excluding Supervisors and red-highlighted rows)
+interface ServerAttendanceRecord {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  dutyDate: string;
+  inTimestamp: string;
+  inTimeFormatted: string;
+  outTimestamp: string | null;
+  outTimeFormatted: string | null;
+  totalMinutes: number;
+  totalHoursFormatted: string;
+  status: 'On Duty' | 'Completed' | 'Pending';
+  post: string;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 const ROSTER_VERSION = 2;
 
+// Predefined 26 Guards / Fire Marshal (no supervisors, no red-highlighted entries)
 const INITIAL_EMPLOYEES: ServerEmployee[] = [
   { id: 'emp_23', name: 'Mounika G', badgeNumber: 'TRN0010457', department: 'Lady Guard', phone: '', isActive: true, createdAt: '2025-01-01T00:00:00.000Z', updatedAt: '2025-01-01T00:00:00.000Z' },
   { id: 'emp_01', name: 'Sana Bee', badgeNumber: 'SIS0134675', department: 'Lady Guard', phone: '', isActive: true, createdAt: '2025-01-01T00:00:00.000Z', updatedAt: '2025-01-01T00:00:00.000Z' },
@@ -70,17 +99,26 @@ const INITIAL_EMPLOYEES: ServerEmployee[] = [
 interface DatabaseData {
   rosterVersion?: number;
   employees: ServerEmployee[];
-  attendance: any[];
-  adminPasswordHash?: string;
-  settings?: {
-    customAdminPassword?: string;
-  };
+  attendance: ServerAttendanceRecord[];
 }
 
-// Ensure Data Directory Exists
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+// Primary Cloud Supabase Client (when configured via env vars)
+function getServerSupabase(): SupabaseClient | null {
+  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const key = (
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
+
+  if (!url || !key || !url.startsWith('http')) {
+    return null;
+  }
+  return createClient(url, key, { auth: { persistSession: false } });
 }
+
+const serverSupabase = getServerSupabase();
 
 // Helpers for Indian Standard Time (IST, UTC+05:30)
 const IST_TIMEZONE = 'Asia/Kolkata';
@@ -111,7 +149,7 @@ function getISTTime(date = new Date()): string {
 function calculateDuration(inIso: string, outIso: string) {
   const inTime = new Date(inIso).getTime();
   const outTime = new Date(outIso).getTime();
-  let diffMs = Math.max(0, outTime - inTime);
+  const diffMs = Math.max(0, outTime - inTime);
   const minutes = Math.floor(diffMs / (1000 * 60));
   const hours = Math.floor(minutes / 60);
   const remainingMinutes = minutes % 60;
@@ -125,8 +163,15 @@ function calculateDuration(inIso: string, outIso: string) {
   return { minutes, hours, remainingMinutes, formatted, decimalHours };
 }
 
-// Database Read & Write Helpers
-function readDb(): DatabaseData {
+// Local Fallback Database Helpers (used only when Supabase env vars are not set)
+function ensureDataDir(): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+}
+
+function readLocalDb(): DatabaseData {
+  ensureDataDir();
   try {
     if (fs.existsSync(DB_FILE)) {
       const raw = fs.readFileSync(DB_FILE, 'utf-8');
@@ -140,436 +185,389 @@ function readDb(): DatabaseData {
           const updatedEmp = empMap.get(rec.employeeId);
           return updatedEmp ? { ...rec, employeeName: updatedEmp.name } : rec;
         });
-        writeDb(parsed);
+        writeLocalDb(parsed);
       }
 
       return parsed;
     }
   } catch (err) {
-    console.error('Error reading database file:', err);
+    console.error('Error reading local database file:', err);
   }
-
-  // Initial seed if file doesn't exist
-  const todayIST = getISTDate();
-  const initialAttendance = [
-    // Seed Sana Bee on duty
-    {
-      id: 'att_init_01',
-      employeeId: 'emp_01',
-      employeeName: 'Sana Bee',
-      dutyDate: todayIST,
-      inTimestamp: new Date(Date.now() - 3 * 3600 * 1000).toISOString(),
-      inTimeFormatted: getISTTime(new Date(Date.now() - 3 * 3600 * 1000)),
-      outTimestamp: null,
-      outTimeFormatted: null,
-      totalMinutes: 0,
-      totalHoursFormatted: '-',
-      status: 'On Duty',
-      post: 'Phase-1 Reception',
-      notes: 'Shift started',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    },
-    // Seed Dharitri Das completed earlier today
-    {
-      id: 'att_init_02',
-      employeeId: 'emp_02',
-      employeeName: 'Dharitri Das',
-      dutyDate: todayIST,
-      inTimestamp: new Date(Date.now() - 10 * 3600 * 1000).toISOString(),
-      inTimeFormatted: getISTTime(new Date(Date.now() - 10 * 3600 * 1000)),
-      outTimestamp: new Date(Date.now() - 2 * 3600 * 1000).toISOString(),
-      outTimeFormatted: getISTTime(new Date(Date.now() - 2 * 3600 * 1000)),
-      totalMinutes: 480,
-      totalHoursFormatted: '8 hrs 0 mins',
-      status: 'Completed',
-      post: 'Phase-2 Reception',
-      notes: 'Duty relieved',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    },
-  ];
 
   const initialData: DatabaseData = {
     rosterVersion: ROSTER_VERSION,
     employees: INITIAL_EMPLOYEES,
-    attendance: initialAttendance,
+    attendance: [],
   };
-  writeDb(initialData);
+  writeLocalDb(initialData);
   return initialData;
 }
 
-function writeDb(data: DatabaseData): void {
+function writeLocalDb(data: DatabaseData): void {
+  ensureDataDir();
   try {
     const tempFile = `${DB_FILE}.tmp`;
     fs.writeFileSync(tempFile, JSON.stringify(data, null, 2), 'utf-8');
     fs.renameSync(tempFile, DB_FILE);
   } catch (err) {
-    console.error('Error writing to database:', err);
+    console.error('Error writing local database:', err);
   }
 }
 
-// ---------------- REST API ROUTES ----------------
+function mapSupabaseEmployee(e: any): ServerEmployee {
+  return {
+    id: e.id,
+    name: e.name,
+    badgeNumber: e.badge_number || '',
+    department: e.department || 'Male Guard',
+    phone: e.phone || '',
+    isActive: e.is_active !== undefined ? Boolean(e.is_active) : true,
+    createdAt: e.created_at || new Date().toISOString(),
+    updatedAt: e.updated_at || new Date().toISOString(),
+  };
+}
 
-// 1. Health check
+function mapSupabaseAttendance(r: any): ServerAttendanceRecord {
+  return {
+    id: r.id,
+    employeeId: r.employee_id,
+    employeeName: r.employee_name,
+    dutyDate: r.duty_date,
+    inTimestamp: r.in_timestamp,
+    inTimeFormatted: r.in_time_formatted,
+    outTimestamp: r.out_timestamp || null,
+    outTimeFormatted: r.out_time_formatted || null,
+    totalMinutes: r.total_minutes ?? 0,
+    totalHoursFormatted: r.total_hours_formatted || '-',
+    status: r.status,
+    post: r.post || 'Phase-1 Reception',
+    notes: r.notes || '',
+    createdAt: r.created_at || new Date().toISOString(),
+    updatedAt: r.updated_at || new Date().toISOString(),
+  };
+}
+
+async function getAllEmployees(activeOnly = false): Promise<ServerEmployee[]> {
+  if (serverSupabase) {
+    let query = serverSupabase.from('employees').select('*');
+    if (activeOnly) query = query.eq('is_active', true);
+    const { data, error } = await query;
+    if (!error && data && data.length > 0) {
+      return data.map(mapSupabaseEmployee);
+    }
+  }
+  const db = readLocalDb();
+  return activeOnly ? db.employees.filter((e) => e.isActive) : db.employees;
+}
+
+async function getAllAttendance(): Promise<ServerAttendanceRecord[]> {
+  if (serverSupabase) {
+    const { data, error } = await serverSupabase
+      .from('attendance')
+      .select('*')
+      .order('in_timestamp', { ascending: false });
+    if (!error && data) {
+      return data.map(mapSupabaseAttendance);
+    }
+  }
+  const db = readLocalDb();
+  return [...db.attendance].sort(
+    (a, b) => new Date(b.inTimestamp).getTime() - new Date(a.inTimestamp).getTime()
+  );
+}
+
+// ---------------- REST API ROUTES (No open admin/delete routes) ----------------
+
 app.get('/api/health', (req: Request, res: Response) => {
-  res.json({ status: 'ok', serverTime: new Date().toISOString(), istTime: getISTTime(), istDate: getISTDate() });
-});
-
-// 2. Employees API
-app.get('/api/employees', (req: Request, res: Response) => {
-  const db = readDb();
-  const onlyActive = req.query.active === 'true';
-  const list = onlyActive ? db.employees.filter((e) => e.isActive) : db.employees;
-  res.json({ employees: list });
-});
-
-app.post('/api/employees', (req: Request, res: Response) => {
-  const { name, badgeNumber, department, phone } = req.body;
-  if (!name || !name.trim()) {
-    return res.status(400).json({ error: 'Employee name is required.' });
-  }
-
-  const cleanName = name.trim();
-  const db = readDb();
-
-  // Check duplicate employee entries
-  const existing = db.employees.find(
-    (e) => e.name.toLowerCase() === cleanName.toLowerCase()
-  );
-  if (existing) {
-    return res.status(400).json({ error: `Employee "${cleanName}" already exists.` });
-  }
-
-  const newId = `emp_${Date.now()}`;
-  const newEmp = {
-    id: newId,
-    name: cleanName,
-    badgeNumber: badgeNumber ? badgeNumber.trim() : `REL-${String(db.employees.length + 1).padStart(3, '0')}`,
-    department: department ? department.trim() : 'Security Reliever',
-    phone: phone ? phone.trim() : '',
-    isActive: true,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-  };
-
-  db.employees.push(newEmp);
-  writeDb(db);
-  return res.status(201).json({ employee: newEmp, message: 'Employee added successfully.' });
-});
-
-app.put('/api/employees/:id', (req: Request, res: Response) => {
-  const { id } = req.params;
-  const { name, badgeNumber, department, phone, isActive } = req.body;
-  const db = readDb();
-
-  const index = db.employees.findIndex((e) => e.id === id);
-  if (index === -1) {
-    return res.status(404).json({ error: 'Employee not found.' });
-  }
-
-  // If name changed, check uniqueness
-  if (name && name.trim()) {
-    const cleanName = name.trim();
-    const duplicate = db.employees.find(
-      (e) => e.id !== id && e.name.toLowerCase() === cleanName.toLowerCase()
-    );
-    if (duplicate) {
-      return res.status(400).json({ error: `Another employee with name "${cleanName}" already exists.` });
-    }
-    db.employees[index].name = cleanName;
-  }
-
-  if (badgeNumber !== undefined) db.employees[index].badgeNumber = badgeNumber.trim();
-  if (department !== undefined) db.employees[index].department = department.trim();
-  if (phone !== undefined) db.employees[index].phone = phone.trim();
-  if (isActive !== undefined) db.employees[index].isActive = Boolean(isActive);
-  db.employees[index].updatedAt = new Date().toISOString();
-
-  writeDb(db);
-  return res.json({ employee: db.employees[index], message: 'Employee updated successfully.' });
-});
-
-app.delete('/api/employees/:id', (req: Request, res: Response) => {
-  const { id } = req.params;
-  const db = readDb();
-  const index = db.employees.findIndex((e) => e.id === id);
-  if (index === -1) {
-    return res.status(404).json({ error: 'Employee not found.' });
-  }
-
-  // Soft delete / deactivate rather than breaking attendance foreign keys
-  db.employees[index].isActive = false;
-  db.employees[index].updatedAt = new Date().toISOString();
-  writeDb(db);
-  return res.json({ success: true, message: 'Employee deactivated successfully.' });
-});
-
-// 3. Attendance API
-app.get('/api/attendance', (req: Request, res: Response) => {
-  const db = readDb();
-  let records = [...db.attendance];
-
-  // Optional filters
-  if (req.query.employeeId) {
-    records = records.filter((r) => r.employeeId === req.query.employeeId);
-  }
-  if (req.query.date) {
-    records = records.filter((r) => r.dutyDate === req.query.date);
-  }
-  if (req.query.status) {
-    records = records.filter((r) => r.status === req.query.status);
-  }
-  if (req.query.search) {
-    const q = (req.query.search as string).toLowerCase();
-    records = records.filter((r) => r.employeeName.toLowerCase().includes(q));
-  }
-
-  // Sort by newest first
-  records.sort((a, b) => new Date(b.inTimestamp).getTime() - new Date(a.inTimestamp).getTime());
-
-  res.json({ attendance: records });
-});
-
-// TIME IN Route
-app.post('/api/attendance/time-in', (req: Request, res: Response) => {
-  const { employeeId, notes, post } = req.body;
-  if (!employeeId) {
-    return res.status(400).json({ error: 'Employee ID is required.' });
-  }
-
-  const db = readDb();
-  const employee = db.employees.find((e) => e.id === employeeId);
-  if (!employee) {
-    return res.status(404).json({ error: 'Employee not found.' });
-  }
-
-  if (!employee.isActive) {
-    return res.status(400).json({ error: 'This employee is marked inactive/deactivated.' });
-  }
-
-  // Rule: Prevent duplicate TIME IN entries while an employee is already on duty
-  const activeRecord = db.attendance.find(
-    (r) => r.employeeId === employeeId && r.status === 'On Duty' && !r.outTimestamp
-  );
-  if (activeRecord) {
-    return res.status(400).json({
-      error: `${employee.name} is ALREADY ON DUTY! Time In recorded at ${activeRecord.inTimeFormatted} on ${activeRecord.dutyDate}. Please Clock Out first.`,
-      activeRecord,
-    });
-  }
-
-  const now = new Date();
-  const inTimeFormatted = getISTTime(now);
-  const dutyDate = getISTDate(now);
-
-  const newRecord = {
-    id: `att_${Date.now()}`,
-    employeeId: employee.id,
-    employeeName: employee.name,
-    dutyDate,
-    inTimestamp: now.toISOString(),
-    inTimeFormatted,
-    outTimestamp: null,
-    outTimeFormatted: null,
-    totalMinutes: 0,
-    totalHoursFormatted: '-',
-    status: 'On Duty',
-    post: post ? post.trim() : 'Phase-1 Reception',
-    notes: notes ? notes.trim() : '',
-    createdAt: now.toISOString(),
-    updatedAt: now.toISOString(),
-  };
-
-  db.attendance.unshift(newRecord);
-  writeDb(db);
-
-  return res.status(201).json({
-    success: true,
-    record: newRecord,
-    message: `Time In successfully recorded for ${employee.name} at ${inTimeFormatted} (IST)`,
-  });
-});
-
-// TIME OUT Route
-app.post('/api/attendance/time-out', (req: Request, res: Response) => {
-  const { employeeId, notes } = req.body;
-  if (!employeeId) {
-    return res.status(400).json({ error: 'Employee ID is required.' });
-  }
-
-  const db = readDb();
-  const employee = db.employees.find((e) => e.id === employeeId);
-  if (!employee) {
-    return res.status(404).json({ error: 'Employee not found.' });
-  }
-
-  // Rule: Do not allow TIME OUT without an active TIME IN
-  const activeRecordIndex = db.attendance.findIndex(
-    (r) => r.employeeId === employeeId && r.status === 'On Duty' && !r.outTimestamp
-  );
-
-  if (activeRecordIndex === -1) {
-    return res.status(400).json({
-      error: `No active duty record found for ${employee.name}. An active Time In is required before recording Time Out.`,
-    });
-  }
-
-  const now = new Date();
-  const record = db.attendance[activeRecordIndex];
-  const outTimeFormatted = getISTTime(now);
-  const duration = calculateDuration(record.inTimestamp, now.toISOString());
-
-  record.outTimestamp = now.toISOString();
-  record.outTimeFormatted = outTimeFormatted;
-  record.totalMinutes = duration.minutes;
-  record.totalHoursFormatted = duration.formatted;
-  record.status = 'Completed';
-  if (notes) {
-    record.notes = record.notes ? `${record.notes} | ${notes.trim()}` : notes.trim();
-  }
-  record.updatedAt = now.toISOString();
-
-  db.attendance[activeRecordIndex] = record;
-  writeDb(db);
-
-  return res.json({
-    success: true,
-    record,
-    duration,
-    message: `Time Out recorded for ${employee.name}! Total duty duration: ${duration.formatted}.`,
-  });
-});
-
-// Admin correction route
-app.put('/api/attendance/:id', (req: Request, res: Response) => {
-  const { id } = req.params;
-  const { inTimeFormatted, outTimeFormatted, dutyDate, status, notes, post, correctionNote, inTimestamp, outTimestamp } = req.body;
-  const db = readDb();
-
-  const index = db.attendance.findIndex((r) => r.id === id);
-  if (index === -1) {
-    return res.status(404).json({ error: 'Attendance record not found.' });
-  }
-
-  const record = db.attendance[index];
-
-  if (inTimeFormatted) record.inTimeFormatted = inTimeFormatted;
-  if (outTimeFormatted !== undefined) record.outTimeFormatted = outTimeFormatted;
-  if (dutyDate) record.dutyDate = dutyDate;
-  if (status) record.status = status;
-  if (post !== undefined) record.post = post;
-  if (notes !== undefined) record.notes = notes;
-  if (inTimestamp) record.inTimestamp = inTimestamp;
-  if (outTimestamp !== undefined) record.outTimestamp = outTimestamp;
-
-  // Recalculate duration if outTimestamp exists
-  if (record.inTimestamp && record.outTimestamp) {
-    const dur = calculateDuration(record.inTimestamp, record.outTimestamp);
-    record.totalMinutes = dur.minutes;
-    record.totalHoursFormatted = dur.formatted;
-    if (record.status === 'On Duty') {
-      record.status = 'Completed';
-    }
-  } else if (!record.outTimestamp) {
-    record.totalMinutes = 0;
-    record.totalHoursFormatted = '-';
-  }
-
-  record.correctedByAdmin = true;
-  record.correctionNote = correctionNote || 'Corrected by supervisor/admin';
-  record.updatedAt = new Date().toISOString();
-
-  db.attendance[index] = record;
-  writeDb(db);
-
-  return res.json({ record, message: 'Attendance record corrected successfully.' });
-});
-
-// Admin delete record route
-app.delete('/api/attendance/:id', (req: Request, res: Response) => {
-  const { id } = req.params;
-  const db = readDb();
-
-  const initialLen = db.attendance.length;
-  db.attendance = db.attendance.filter((r) => r.id !== id);
-
-  if (db.attendance.length === initialLen) {
-    return res.status(404).json({ error: 'Attendance record not found.' });
-  }
-
-  writeDb(db);
-  return res.json({ success: true, message: 'Record deleted successfully.' });
-});
-
-// 4. Dashboard Statistics
-app.get('/api/stats', (req: Request, res: Response) => {
-  const db = readDb();
-  const todayIST = getISTDate();
-
-  const totalRegisteredEmployees = db.employees.filter((e) => e.isActive).length;
-
-  const activeRecords = db.attendance.filter(
-    (r) => r.status === 'On Duty' && !r.outTimestamp
-  );
-  const employeesOnDuty = activeRecords.length;
-
-  const todayCompleted = db.attendance.filter(
-    (r) => r.dutyDate === todayIST && r.status === 'Completed'
-  );
-  const completedEntriesToday = todayCompleted.length;
-
-  // Employees who checked in today (either on duty or completed)
-  const checkedInEmpIds = new Set(
-    db.attendance
-      .filter((r) => r.dutyDate === todayIST)
-      .map((r) => r.employeeId)
-  );
-
-  const notCheckedInCount = Math.max(0, totalRegisteredEmployees - checkedInEmpIds.size);
-
-  // Total duty hours today in minutes
-  const totalDutyMinutesToday = todayCompleted.reduce((acc, r) => acc + (r.totalMinutes || 0), 0);
-  const totalDutyHoursToday = parseFloat((totalDutyMinutesToday / 60).toFixed(1));
-
-  // Active relievers list with live calculated elapsed time
-  const now = Date.now();
-  const activeRelievers = activeRecords.map((r) => {
-    const elapsedMs = Math.max(0, now - new Date(r.inTimestamp).getTime());
-    const elapsedMinutes = Math.floor(elapsedMs / (1000 * 60));
-    const h = Math.floor(elapsedMinutes / 60);
-    const m = elapsedMinutes % 60;
-    const elapsedFormatted = `${h}h ${m}m on duty`;
-
-    return {
-      recordId: r.id,
-      employeeId: r.employeeId,
-      employeeName: r.employeeName,
-      inTimeFormatted: r.inTimeFormatted,
-      inTimestamp: r.inTimestamp,
-      dutyDate: r.dutyDate,
-      elapsedMinutes,
-      elapsedFormatted,
-    };
-  });
-
   res.json({
-    totalRegisteredEmployees,
-    employeesOnDuty,
-    completedEntriesToday,
-    notCheckedInCount,
-    totalDutyHoursToday,
-    totalDutyMinutesToday,
-    activeRelievers,
+    status: 'ok',
+    storage: serverSupabase ? 'supabase' : 'local',
+    serverTime: new Date().toISOString(),
+    istTime: getISTTime(),
+    istDate: getISTDate(),
   });
+});
+
+app.get('/api/employees', async (req: Request, res: Response) => {
+  try {
+    const onlyActive = req.query.active === 'true';
+    const employees = await getAllEmployees(onlyActive);
+    res.json({ employees });
+  } catch (err) {
+    console.error('GET /api/employees error:', err);
+    res.status(500).json({ error: 'Failed to load guard roster.' });
+  }
+});
+
+app.get('/api/attendance', async (req: Request, res: Response) => {
+  try {
+    let records = await getAllAttendance();
+
+    if (req.query.employeeId) {
+      records = records.filter((r) => r.employeeId === req.query.employeeId);
+    }
+    if (req.query.date) {
+      records = records.filter((r) => r.dutyDate === req.query.date);
+    }
+    if (req.query.status) {
+      records = records.filter((r) => r.status === req.query.status);
+    }
+    if (req.query.search) {
+      const q = String(req.query.search).toLowerCase();
+      records = records.filter((r) => r.employeeName.toLowerCase().includes(q));
+    }
+
+    res.json({ attendance: records });
+  } catch (err) {
+    console.error('GET /api/attendance error:', err);
+    res.status(500).json({ error: 'Failed to load attendance logs.' });
+  }
+});
+
+app.post('/api/attendance/time-in', async (req: Request, res: Response) => {
+  try {
+    const { employeeId, notes, post } = req.body || {};
+    if (!employeeId || typeof employeeId !== 'string') {
+      return res.status(400).json({ error: 'Employee ID is required.' });
+    }
+
+    const cleanPost = typeof post === 'string' ? post.trim() : 'Phase-1 Reception';
+    if (!OFFICIAL_POSTS.includes(cleanPost as (typeof OFFICIAL_POSTS)[number])) {
+      return res.status(400).json({ error: 'Invalid post selected.' });
+    }
+
+    const employees = await getAllEmployees();
+    const employee = employees.find((e) => e.id === employeeId);
+    if (!employee) {
+      return res.status(404).json({ error: 'Guard not found.' });
+    }
+    if (!employee.isActive) {
+      return res.status(400).json({ error: 'This guard is marked inactive.' });
+    }
+
+    const existingRecords = await getAllAttendance();
+    const activeRecord = existingRecords.find(
+      (r) => r.employeeId === employeeId && r.status === 'On Duty' && !r.outTimestamp
+    );
+    if (activeRecord) {
+      return res.status(400).json({
+        error: `${employee.name} is already relieving since ${activeRecord.inTimeFormatted}. Tap Time Out first.`,
+        activeRecord,
+      });
+    }
+
+    const now = new Date();
+    const inTimeFormatted = getISTTime(now);
+    const dutyDate = getISTDate(now);
+
+    const newRecord: ServerAttendanceRecord = {
+      id: `att_${Date.now()}`,
+      employeeId: employee.id,
+      employeeName: employee.name,
+      dutyDate,
+      inTimestamp: now.toISOString(),
+      inTimeFormatted,
+      outTimestamp: null,
+      outTimeFormatted: null,
+      totalMinutes: 0,
+      totalHoursFormatted: '-',
+      status: 'On Duty',
+      post: cleanPost,
+      notes: typeof notes === 'string' ? notes.trim().slice(0, 200) : '',
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    };
+
+    if (serverSupabase) {
+      const { error } = await serverSupabase.from('attendance').insert({
+        id: newRecord.id,
+        employee_id: newRecord.employeeId,
+        employee_name: newRecord.employeeName,
+        duty_date: newRecord.dutyDate,
+        in_timestamp: newRecord.inTimestamp,
+        in_time_formatted: newRecord.inTimeFormatted,
+        out_timestamp: null,
+        out_time_formatted: null,
+        total_minutes: 0,
+        total_hours_formatted: '-',
+        status: 'On Duty',
+        post: newRecord.post,
+        notes: newRecord.notes,
+      });
+      if (error) {
+        console.error('Supabase time-in error:', error);
+        return res.status(500).json({ error: 'Failed to save Time In to database.' });
+      }
+    } else {
+      const db = readLocalDb();
+      db.attendance.unshift(newRecord);
+      writeLocalDb(db);
+    }
+
+    return res.status(201).json({
+      success: true,
+      record: newRecord,
+      message: `Time In recorded for ${employee.name} at ${inTimeFormatted} (IST)`,
+    });
+  } catch (err) {
+    console.error('POST /api/attendance/time-in error:', err);
+    return res.status(500).json({ error: 'Failed to record Time In.' });
+  }
+});
+
+app.post('/api/attendance/time-out', async (req: Request, res: Response) => {
+  try {
+    const { employeeId, notes } = req.body || {};
+    if (!employeeId || typeof employeeId !== 'string') {
+      return res.status(400).json({ error: 'Employee ID is required.' });
+    }
+
+    const employees = await getAllEmployees();
+    const employee = employees.find((e) => e.id === employeeId);
+    if (!employee) {
+      return res.status(404).json({ error: 'Guard not found.' });
+    }
+
+    const existingRecords = await getAllAttendance();
+    const activeRecord = existingRecords.find(
+      (r) => r.employeeId === employeeId && r.status === 'On Duty' && !r.outTimestamp
+    );
+
+    if (!activeRecord) {
+      return res.status(400).json({
+        error: `No active relieving entry found for ${employee.name}. Tap Time In first.`,
+      });
+    }
+
+    const now = new Date();
+    const outTimeFormatted = getISTTime(now);
+    const duration = calculateDuration(activeRecord.inTimestamp, now.toISOString());
+
+    const updatedNotes =
+      typeof notes === 'string' && notes.trim()
+        ? activeRecord.notes
+          ? `${activeRecord.notes} | ${notes.trim().slice(0, 200)}`
+          : notes.trim().slice(0, 200)
+        : activeRecord.notes || '';
+
+    const updatedRecord: ServerAttendanceRecord = {
+      ...activeRecord,
+      outTimestamp: now.toISOString(),
+      outTimeFormatted,
+      totalMinutes: duration.minutes,
+      totalHoursFormatted: duration.formatted,
+      status: 'Completed',
+      notes: updatedNotes,
+      updatedAt: now.toISOString(),
+    };
+
+    if (serverSupabase) {
+      const { error } = await serverSupabase
+        .from('attendance')
+        .update({
+          out_timestamp: updatedRecord.outTimestamp,
+          out_time_formatted: updatedRecord.outTimeFormatted,
+          total_minutes: updatedRecord.totalMinutes,
+          total_hours_formatted: updatedRecord.totalHoursFormatted,
+          status: 'Completed',
+          notes: updatedRecord.notes,
+          updated_at: updatedRecord.updatedAt,
+        })
+        .eq('id', activeRecord.id);
+
+      if (error) {
+        console.error('Supabase time-out error:', error);
+        return res.status(500).json({ error: 'Failed to save Time Out to database.' });
+      }
+    } else {
+      const db = readLocalDb();
+      const idx = db.attendance.findIndex((r) => r.id === activeRecord.id);
+      if (idx !== -1) {
+        db.attendance[idx] = updatedRecord;
+        writeLocalDb(db);
+      }
+    }
+
+    return res.json({
+      success: true,
+      record: updatedRecord,
+      duration,
+      message: `Time Out recorded for ${employee.name}! Duration: ${duration.formatted}.`,
+    });
+  } catch (err) {
+    console.error('POST /api/attendance/time-out error:', err);
+    return res.status(500).json({ error: 'Failed to record Time Out.' });
+  }
+});
+
+app.get('/api/stats', async (req: Request, res: Response) => {
+  try {
+    const employees = await getAllEmployees(true);
+    const attendance = await getAllAttendance();
+    const todayIST = getISTDate();
+
+    const activeRecords = attendance.filter(
+      (r) => r.status === 'On Duty' && !r.outTimestamp
+    );
+    const todayCompleted = attendance.filter(
+      (r) => r.dutyDate === todayIST && r.status === 'Completed'
+    );
+    const checkedInEmpIds = new Set(
+      attendance.filter((r) => r.dutyDate === todayIST).map((r) => r.employeeId)
+    );
+
+    const totalDutyMinutesToday = todayCompleted.reduce(
+      (acc, r) => acc + (r.totalMinutes || 0),
+      0
+    );
+
+    const now = Date.now();
+    const activeRelievers = activeRecords.map((r) => {
+      const elapsedMinutes = Math.floor(
+        Math.max(0, now - new Date(r.inTimestamp).getTime()) / (1000 * 60)
+      );
+      const h = Math.floor(elapsedMinutes / 60);
+      const m = elapsedMinutes % 60;
+      return {
+        recordId: r.id,
+        employeeId: r.employeeId,
+        employeeName: r.employeeName,
+        inTimeFormatted: r.inTimeFormatted,
+        inTimestamp: r.inTimestamp,
+        dutyDate: r.dutyDate,
+        elapsedMinutes,
+        elapsedFormatted: h === 0 ? `${m}m` : `${h}h ${m}m`,
+      };
+    });
+
+    res.json({
+      totalRegisteredEmployees: employees.length,
+      employeesOnDuty: activeRecords.length,
+      completedEntriesToday: todayCompleted.length,
+      notCheckedInCount: Math.max(0, employees.length - checkedInEmpIds.size),
+      totalDutyHoursToday: parseFloat((totalDutyMinutesToday / 60).toFixed(1)),
+      totalDutyMinutesToday,
+      activeRelievers,
+    });
+  } catch (err) {
+    console.error('GET /api/stats error:', err);
+    res.status(500).json({ error: 'Failed to load stats.' });
+  }
 });
 
 // ---------------- VITE MIDDLEWARE / STATIC ASSETS ----------------
 
 async function startServer() {
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== 'production') {
+    process.env.DISABLE_HMR = 'true';
     const vitePromise = createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(async (req: Request, res: Response, next) => {
@@ -587,12 +585,15 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Security Reliever Duty Tracker server running at http://0.0.0.0:${PORT}`);
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(
+      `Security Reliever Duty Tracker running at http://0.0.0.0:${PORT} (storage: ${
+        serverSupabase ? 'supabase' : 'local'
+      })`
+    );
   });
 }
 
 startServer().catch((err) => {
   console.error('Server startup error:', err);
 });
-

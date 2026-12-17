@@ -4,14 +4,11 @@
  */
 
 import { Employee, AttendanceRecord, DashboardStats } from '../types.ts';
-import { getSupabaseClient, getSupabaseCredentials } from '../lib/supabase.ts';
+import { getSupabaseClient } from '../lib/supabase.ts';
 import * as XLSX from 'xlsx';
 
 const API_BASE = '/api';
 
-/**
- * Helper to handle fetch responses
- */
 async function handleResponse<T>(res: Response): Promise<T> {
   const json = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -49,10 +46,6 @@ async function fetchWithRetry(
 // ---------------- EMPLOYEES ----------------
 
 export async function fetchEmployees(activeOnly = false): Promise<Employee[]> {
-  const res = await fetchWithRetry(`${API_BASE}/employees?active=${activeOnly}`);
-  const data = await handleResponse<{ employees: Employee[] }>(res);
-
-  // If Supabase is configured, check if we should supplement or verify
   const supabase = getSupabaseClient();
   if (supabase) {
     try {
@@ -65,8 +58,8 @@ export async function fetchEmployees(activeOnly = false): Promise<Employee[]> {
         return sbData.map((e: any) => ({
           id: e.id,
           name: e.name,
-          badgeNumber: e.badge_number || e.badgeNumber || 'REL-000',
-          department: e.department || 'Security Reliever',
+          badgeNumber: e.badge_number || e.badgeNumber || '',
+          department: e.department || 'Male Guard',
           phone: e.phone || '',
           isActive: e.is_active !== undefined ? e.is_active : true,
           createdAt: e.created_at || new Date().toISOString(),
@@ -78,89 +71,9 @@ export async function fetchEmployees(activeOnly = false): Promise<Employee[]> {
     }
   }
 
+  const res = await fetchWithRetry(`${API_BASE}/employees?active=${activeOnly}`);
+  const data = await handleResponse<{ employees: Employee[] }>(res);
   return data.employees;
-}
-
-export async function addEmployee(employee: {
-  name: string;
-  badgeNumber?: string;
-  department?: string;
-  phone?: string;
-}): Promise<Employee> {
-  const res = await fetch(`${API_BASE}/employees`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(employee),
-  });
-  const data = await handleResponse<{ employee: Employee; message: string }>(res);
-
-  // Sync to Supabase if configured
-  const supabase = getSupabaseClient();
-  if (supabase) {
-    try {
-      await supabase.from('employees').upsert({
-        id: data.employee.id,
-        name: data.employee.name,
-        badge_number: data.employee.badgeNumber,
-        department: data.employee.department,
-        phone: data.employee.phone,
-        is_active: data.employee.isActive,
-      });
-    } catch (e) {
-      console.warn('Supabase sync error on addEmployee:', e);
-    }
-  }
-
-  return data.employee;
-}
-
-export async function updateEmployee(
-  id: string,
-  updates: Partial<Employee>
-): Promise<Employee> {
-  const res = await fetch(`${API_BASE}/employees/${id}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(updates),
-  });
-  const data = await handleResponse<{ employee: Employee; message: string }>(res);
-
-  const supabase = getSupabaseClient();
-  if (supabase) {
-    try {
-      await supabase
-        .from('employees')
-        .update({
-          name: updates.name,
-          badge_number: updates.badgeNumber,
-          department: updates.department,
-          phone: updates.phone,
-          is_active: updates.isActive,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', id);
-    } catch (e) {
-      console.warn('Supabase sync error on updateEmployee:', e);
-    }
-  }
-
-  return data.employee;
-}
-
-export async function deactivateEmployee(id: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/employees/${id}`, {
-    method: 'DELETE',
-  });
-  await handleResponse(res);
-
-  const supabase = getSupabaseClient();
-  if (supabase) {
-    try {
-      await supabase.from('employees').update({ is_active: false }).eq('id', id);
-    } catch (e) {
-      console.warn('Supabase sync error on deactivateEmployee:', e);
-    }
-  }
 }
 
 // ---------------- ATTENDANCE ----------------
@@ -171,16 +84,6 @@ export async function fetchAttendance(filters?: {
   status?: string;
   search?: string;
 }): Promise<AttendanceRecord[]> {
-  const params = new URLSearchParams();
-  if (filters?.employeeId) params.append('employeeId', filters.employeeId);
-  if (filters?.date) params.append('date', filters.date);
-  if (filters?.status) params.append('status', filters.status);
-  if (filters?.search) params.append('search', filters.search);
-
-  const res = await fetchWithRetry(`${API_BASE}/attendance?${params.toString()}`);
-  const data = await handleResponse<{ attendance: AttendanceRecord[] }>(res);
-
-  // If Supabase is active, merge or refresh
   const supabase = getSupabaseClient();
   if (supabase) {
     try {
@@ -189,8 +92,10 @@ export async function fetchAttendance(filters?: {
       if (filters?.date) query = query.eq('duty_date', filters.date);
       if (filters?.status) query = query.eq('status', filters.status);
 
-      const { data: sbData, error } = await query.order('in_timestamp', { ascending: false });
-      if (!error && sbData && sbData.length > 0) {
+      const { data: sbData, error } = await query.order('in_timestamp', {
+        ascending: false,
+      });
+      if (!error && sbData) {
         return sbData.map((r: any) => ({
           id: r.id,
           employeeId: r.employee_id || r.employeeId,
@@ -203,9 +108,8 @@ export async function fetchAttendance(filters?: {
           totalMinutes: r.total_minutes !== undefined ? r.total_minutes : 0,
           totalHoursFormatted: r.total_hours_formatted || r.totalHoursFormatted || '-',
           status: r.status,
+          post: r.post || 'Phase-1 Reception',
           notes: r.notes || '',
-          correctedByAdmin: r.corrected_by_admin || false,
-          correctionNote: r.correction_note || '',
           createdAt: r.created_at || new Date().toISOString(),
           updatedAt: r.updated_at || new Date().toISOString(),
         }));
@@ -215,6 +119,14 @@ export async function fetchAttendance(filters?: {
     }
   }
 
+  const params = new URLSearchParams();
+  if (filters?.employeeId) params.append('employeeId', filters.employeeId);
+  if (filters?.date) params.append('date', filters.date);
+  if (filters?.status) params.append('status', filters.status);
+  if (filters?.search) params.append('search', filters.search);
+
+  const res = await fetchWithRetry(`${API_BASE}/attendance?${params.toString()}`);
+  const data = await handleResponse<{ attendance: AttendanceRecord[] }>(res);
   return data.attendance;
 }
 
@@ -228,13 +140,16 @@ export async function recordTimeIn(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ employeeId, post, notes }),
   });
-  const data = await handleResponse<{ success: boolean; record: AttendanceRecord; message: string }>(res);
+  const data = await handleResponse<{
+    success: boolean;
+    record: AttendanceRecord;
+    message: string;
+  }>(res);
 
-  // Push to Supabase if available
   const supabase = getSupabaseClient();
   if (supabase) {
     try {
-      await supabase.from('attendance').insert({
+      await supabase.from('attendance').upsert({
         id: data.record.id,
         employee_id: data.record.employeeId,
         employee_name: data.record.employeeName,
@@ -246,6 +161,7 @@ export async function recordTimeIn(
         total_minutes: 0,
         total_hours_formatted: '-',
         status: 'On Duty',
+        post: data.record.post || 'Phase-1 Reception',
         notes: data.record.notes || '',
       });
     } catch (e) {
@@ -265,9 +181,13 @@ export async function recordTimeOut(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ employeeId, notes }),
   });
-  const data = await handleResponse<{ success: boolean; record: AttendanceRecord; duration: any; message: string }>(res);
+  const data = await handleResponse<{
+    success: boolean;
+    record: AttendanceRecord;
+    duration: any;
+    message: string;
+  }>(res);
 
-  // Update in Supabase
   const supabase = getSupabaseClient();
   if (supabase) {
     try {
@@ -289,59 +209,6 @@ export async function recordTimeOut(
   }
 
   return { record: data.record, duration: data.duration, message: data.message };
-}
-
-export async function updateAttendanceRecord(
-  id: string,
-  updates: Partial<AttendanceRecord> & { inTimestamp?: string; outTimestamp?: string }
-): Promise<{ record: AttendanceRecord; message: string }> {
-  const res = await fetch(`${API_BASE}/attendance/${id}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(updates),
-  });
-  const data = await handleResponse<{ record: AttendanceRecord; message: string }>(res);
-
-  const supabase = getSupabaseClient();
-  if (supabase) {
-    try {
-      await supabase
-        .from('attendance')
-        .update({
-          duty_date: data.record.dutyDate,
-          in_time_formatted: data.record.inTimeFormatted,
-          out_time_formatted: data.record.outTimeFormatted,
-          total_minutes: data.record.totalMinutes,
-          total_hours_formatted: data.record.totalHoursFormatted,
-          status: data.record.status,
-          notes: data.record.notes,
-          corrected_by_admin: true,
-          correction_note: data.record.correctionNote,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', id);
-    } catch (e) {
-      console.warn('Supabase update error on updateAttendanceRecord:', e);
-    }
-  }
-
-  return data;
-}
-
-export async function deleteAttendanceRecord(id: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/attendance/${id}`, {
-    method: 'DELETE',
-  });
-  await handleResponse(res);
-
-  const supabase = getSupabaseClient();
-  if (supabase) {
-    try {
-      await supabase.from('attendance').delete().eq('id', id);
-    } catch (e) {
-      console.warn('Supabase delete error on deleteAttendanceRecord:', e);
-    }
-  }
 }
 
 // ---------------- DASHBOARD STATS ----------------
@@ -450,7 +317,6 @@ export async function shareAttendanceExcel(
     return 'shared';
   }
 
-  // Fallback: download the .xlsx file directly if browser doesn't support native file sharing
   triggerBlobDownload(blob, filename);
   return 'downloaded';
 }
@@ -528,5 +394,3 @@ export function exportAttendanceToCSV(
   const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
   triggerBlobDownload(blob, filename);
 }
-
-
